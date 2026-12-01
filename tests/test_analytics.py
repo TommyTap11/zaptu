@@ -22,6 +22,7 @@ def client(tmp_path, monkeypatch):
     config.settings.rate_limit_per_minute = 1000
     config.settings.webhook_url = None
     monkeypatch.delenv("ZAPTU_ANALYTICS_DB", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("STATS_TOKEN", TOKEN)
     from aslc import server
 
@@ -122,19 +123,73 @@ def test_no_ip_or_user_agent_stored(client, tmp_path):
     assert "ip" not in cols
 
 
+MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+
+
 def test_api_and_mcp_usage_counted(client):
     client.get("/v1/services")
     client.post("/v1/intake", json={"service_type": "plumbing", "zip_code": "33101", "dry_run": True})
     client.post(
         "/mcp",
-        headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+        headers=MCP_HEADERS,
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_supported_services", "arguments": {}}},
     )
     api = {r["name"]: r["count"] for r in stats(client)["api_by_endpoint"]}
     assert api["/v1/services"] == 1
     assert api["/v1/intake"] == 1
-    assert api["mcp"] == 1
+    assert "mcp" not in api  # raw /mcp requests are not stored
     assert api["mcp_tool:list_supported_services"] == 1
+
+
+def test_mcp_probes_and_health_are_not_stored(client):
+    client.get("/health")
+    client.head("/health")
+    client.get("/mcp")
+    client.head("/mcp")
+    client.post(
+        "/mcp",
+        headers=MCP_HEADERS,
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "0"}}},
+    )
+    client.post("/mcp", headers=MCP_HEADERS, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    s = stats(client)
+    assert s["totals"]["api_calls"] == 0
+    assert s["api_by_endpoint"] == []
+    # Real page visits and call clicks still record.
+    beacon(client, '{"e":"pageview","p":"/"}')
+    beacon(client, '{"e":"call_click","p":"/plumbing/"}')
+    s = stats(client)
+    assert s["totals"]["visits"] == 1
+    assert s["totals"]["call_clicks"] == 1
+    assert s["totals"]["api_calls"] == 0
+    assert "mcp" not in {r["name"] for r in s["api_by_endpoint"]}
+
+
+def test_mcp_intake_tool_still_counted_and_works(client):
+    r = client.post(
+        "/mcp",
+        headers=MCP_HEADERS,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "request_home_service",
+            "arguments": {
+                "service_type": "house_cleaning",
+                "zip_code": "33139",
+                "customer_name": "Test Person",
+                "customer_phone": "3055550100",
+                "consent_to_contact": True,
+                "dry_run": True,
+            },
+        }},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "error" not in body
+    text = body["result"]["content"][0]["text"]
+    assert "received" in text and "dry_run" in text
+    api = {r["name"]: r["count"] for r in stats(client)["api_by_endpoint"]}
+    assert api["mcp_tool:request_home_service"] == 1
+    assert "mcp" not in api
 
 
 def test_every_page_loads_counter_script():

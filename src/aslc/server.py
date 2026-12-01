@@ -726,20 +726,29 @@ class _StatelessGetGuard:
         await self.app(scope, receive, send)
 
 
-_COUNTED_API = {("POST", "/mcp"): "mcp", ("POST", "/v1/intake"): "/v1/intake", ("GET", "/v1/services"): "/v1/services"}
+# /mcp probes (initialize, tools/list, GET/HEAD) were ~2k–2.4k rows/day and
+# exhausted Neon Free compute. Tool calls are still counted in the handlers
+# (mcp_tool:...). /health is a Render/uptime probe and is never stored.
+_SKIP_API_COUNT = {"/mcp", "/health"}
+_COUNTED_API = {("POST", "/v1/intake"): "/v1/intake", ("GET", "/v1/services"): "/v1/services"}
 
 
 class _UsageCounter:
-    """Counts API/MCP requests (endpoint + day only; nothing about the caller)."""
+    """Counts API requests (endpoint + day only; nothing about the caller).
+
+    /mcp and /health skip the database entirely (no connection, no write).
+    """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            name = _COUNTED_API.get((scope["method"], scope["path"].rstrip("/") or "/"))
-            if name:
-                analytics.record_api(name)
+            path = scope["path"].rstrip("/") or "/"
+            if path not in _SKIP_API_COUNT:
+                name = _COUNTED_API.get((scope["method"], path))
+                if name:
+                    analytics.record_api(name)
         await self.app(scope, receive, send)
 
 
