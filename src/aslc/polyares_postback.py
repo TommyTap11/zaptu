@@ -17,18 +17,19 @@ per event. Omitting delivery_id means every event for that lead_id shares
 one row.
 
 HMAC: set POLYARE_POSTBACK_SECRET in the environment (never in the repo).
-When it is unset, the postback is accepted and a warning is logged. When it
-is set, the request must carry a lowercase hex HMAC-SHA256 (optional
-``sha256=`` prefix) in the X-Polyares-Signature or X-Signature header, or in
-a signature / sig / hash field. The signed message may be any of:
+When it is unset or blank, every request is rejected with HTTP 503
+``{"error": "postback not configured"}`` and nothing is stored.
+``POLYARES_POSTBACK_SECRET`` is accepted as an alias. When a secret is set,
+the request must carry a lowercase hex HMAC-SHA256 (optional ``sha256=``
+prefix) in the X-Polyares-Signature or X-Signature header, or in a
+signature / sig / hash field. The signed message may be any of:
 
 - the canonical field string: present fields, sorted by name, ``key=value``
   joined with ``&`` (empty fields omitted; signature fields omitted)
 - the raw POST body
 - the query string with signature fields removed (original or sorted order)
 
-Compare with hmac.compare_digest. POLYARE_POSTBACK_SECRET is also accepted
-as an alias so a correctly spelled env var still verifies.
+Compare with hmac.compare_digest.
 """
 
 from __future__ import annotations
@@ -129,12 +130,21 @@ class PostbackError(Exception):
 
 
 def postback_secret() -> str | None:
-    """Return the HMAC secret, or None when verification is not configured."""
+    """Return the HMAC secret, or None when it is unset or blank."""
     for name in _SECRET_ENVS:
         raw = (os.getenv(name) or "").strip()
         if raw:
             return raw
     return None
+
+
+def _require_secret() -> str:
+    """Fail closed. An unset or blank secret rejects the request before storage."""
+    secret = postback_secret()
+    if not secret:
+        _log.error("POLYARE_POSTBACK_SECRET is unset; rejecting Polyares postback")
+        raise PostbackError(503, "postback not configured", "Postback verification is not configured.")
+    return secret
 
 
 def canonical_message(fields: dict[str, str]) -> str:
@@ -438,15 +448,10 @@ def record_postback(data: dict, *, raw_body: bytes, query_string: bytes, headers
     incoming = dict(data)
     signatures = _signatures(incoming, headers)
     fields = _known_fields(incoming)
-    secret = postback_secret()
-    if secret:
-        _verify(secret, fields, raw_body, query_string, signatures)
+    secret = _require_secret()
+    _verify(secret, fields, raw_body, query_string, signatures)
     record = _validate(fields)
     duplicate = upsert_conversion(record)
-    if not secret:
-        _log.warning(
-            "POLYARE_POSTBACK_SECRET is unset; accepting Polyares postback without HMAC verification"
-        )
     _log.info(
         "polyares_postback event=%s category=%s payout=%s duplicate=%s",
         record.get("event") or "",
@@ -481,6 +486,7 @@ def _query_dict(request: Request) -> dict:
 async def handle_postback(request: Request) -> JSONResponse:
     """GET query postback or POST JSON/form postback. 200 once the row is stored."""
     try:
+        _require_secret()
         raw = await request.body()
         merged = _query_dict(request)
         if request.method.upper() == "POST":

@@ -28,6 +28,9 @@ def _payload(**overrides):
     return body
 
 
+SECRET = "test-postback-secret"
+
+
 def _sign(secret: str, fields: dict) -> str:
     from aslc.polyares_postback import canonical_message
 
@@ -35,11 +38,22 @@ def _sign(secret: str, fields: dict) -> str:
     return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _signed(fields: dict, secret: str = SECRET) -> dict[str, str]:
+    return {"X-Polyares-Signature": _sign(secret, fields)}
+
+
+def _assert_nothing_stored(tmp_path) -> None:
+    from aslc.polyares_postback import list_conversions
+
+    assert list_conversions() == []
+    assert not (tmp_path / "polyares_conversions.jsonl").exists()
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ZAPTU_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("POLYARE_POSTBACK_SECRET", raising=False)
+    monkeypatch.setenv("POLYARE_POSTBACK_SECRET", SECRET)
     monkeypatch.delenv("POLYARES_POSTBACK_SECRET", raising=False)
     monkeypatch.setenv("RATE_LIMIT_PER_MINUTE", "1000")
 
@@ -55,7 +69,8 @@ def client(tmp_path, monkeypatch):
 
 def test_post_json_happy_path_logs_payout_category_event(client, caplog):
     caplog.set_level(logging.INFO, logger="zaptu.polyares")
-    response = client.post("/v1/polyares-postback", json=_payload())
+    fields = _payload()
+    response = client.post("/v1/polyares-postback", json=fields, headers=_signed(fields))
     assert response.status_code == 200
     body = response.json()
     assert body == {"ok": True, "status": "accepted", "duplicate": False, "event": "lead"}
@@ -77,7 +92,8 @@ def test_post_json_happy_path_logs_payout_category_event(client, caplog):
 
 
 def test_get_query_postback(client):
-    response = client.get("/v1/polyares-postback", params=_payload(event="call", payout="40"))
+    fields = _payload(event="call", payout="40")
+    response = client.get("/v1/polyares-postback", params=fields, headers=_signed(fields))
     assert response.status_code == 200
     assert response.json()["event"] == "call"
     assert response.json()["duplicate"] is False
@@ -89,11 +105,14 @@ def test_get_query_postback(client):
 
 
 def test_idempotent_upsert_updates_same_delivery(client):
-    first = client.post("/v1/polyares-postback", json=_payload())
+    first_body = _payload()
+    first = client.post("/v1/polyares-postback", json=first_body, headers=_signed(first_body))
     assert first.json()["duplicate"] is False
+    second_body = _payload(event="call", payout="18.00", category="pest")
     second = client.post(
         "/v1/polyares-postback",
-        json=_payload(event="call", payout="18.00", category="pest"),
+        json=second_body,
+        headers=_signed(second_body),
     )
     assert second.status_code == 200
     assert second.json()["duplicate"] is True
@@ -111,8 +130,10 @@ def test_idempotent_upsert_updates_same_delivery(client):
 
 
 def test_same_lead_different_delivery_ids_stay_separate(client):
-    client.post("/v1/polyares-postback", json=_payload(delivery_id="del-a", event="lead"))
-    client.post("/v1/polyares-postback", json=_payload(delivery_id="del-b", event="return", payout="0"))
+    lead = _payload(delivery_id="del-a", event="lead")
+    returned = _payload(delivery_id="del-b", event="return", payout="0")
+    client.post("/v1/polyares-postback", json=lead, headers=_signed(lead))
+    client.post("/v1/polyares-postback", json=returned, headers=_signed(returned))
 
     from aslc.polyares_postback import list_conversions
 
@@ -124,9 +145,9 @@ def test_same_lead_different_delivery_ids_stay_separate(client):
 def test_lead_id_fallback_is_idempotent(client):
     body = _payload()
     del body["delivery_id"]
-    assert client.post("/v1/polyares-postback", json=body).json()["duplicate"] is False
+    assert client.post("/v1/polyares-postback", json=body, headers=_signed(body)).json()["duplicate"] is False
     body["payout"] = "9"
-    assert client.get("/v1/polyares-postback", params=body).json()["duplicate"] is True
+    assert client.get("/v1/polyares-postback", params=body, headers=_signed(body)).json()["duplicate"] is True
 
     from aslc.polyares_postback import list_conversions
 
@@ -136,15 +157,45 @@ def test_lead_id_fallback_is_idempotent(client):
     assert rows[0]["payout"] == "9"
 
 
-def test_missing_secret_accepts_and_warns(client, caplog, monkeypatch):
+def test_unset_secret_rejected_and_stores_nothing(client, tmp_path, monkeypatch):
     monkeypatch.delenv("POLYARE_POSTBACK_SECRET", raising=False)
     monkeypatch.delenv("POLYARES_POSTBACK_SECRET", raising=False)
-    caplog.set_level(logging.WARNING, logger="zaptu.polyares")
-    response = client.post("/v1/polyares-postback", json=_payload())
-    assert response.status_code == 200
-    assert response.json()["ok"] is True
-    assert "POLYARE_POSTBACK_SECRET is unset" in caplog.text
-    assert "without HMAC" in caplog.text
+    fields = _payload()
+    response = client.post(
+        "/v1/polyares-postback",
+        json=fields,
+        headers=_signed(fields, secret="not-configured"),
+    )
+    assert response.status_code == 503
+    assert response.json()["error"] == "postback not configured"
+    queried = client.get("/v1/polyares-postback", params=fields, headers=_signed(fields))
+    assert queried.status_code == 503
+    assert queried.json()["error"] == "postback not configured"
+    _assert_nothing_stored(tmp_path)
+
+
+def test_empty_secret_rejected_and_stores_nothing(client, tmp_path, monkeypatch):
+    for blank in ("", "   "):
+        monkeypatch.setenv("POLYARE_POSTBACK_SECRET", blank)
+        monkeypatch.setenv("POLYARES_POSTBACK_SECRET", blank)
+        fields = _payload(delivery_id=f"del-blank-{len(blank)}")
+        response = client.post("/v1/polyares-postback", json=fields, headers=_signed(fields))
+        assert response.status_code == 503
+        assert response.json()["error"] == "postback not configured"
+    _assert_nothing_stored(tmp_path)
+
+
+def test_wrong_secret_rejected_and_stores_nothing(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("POLYARE_POSTBACK_SECRET", SECRET)
+    fields = _payload(delivery_id="del-wrong")
+    response = client.post(
+        "/v1/polyares-postback",
+        json=fields,
+        headers=_signed(fields, secret="different-secret"),
+    )
+    assert response.status_code == 401
+    assert response.json()["error"] == "invalid_signature"
+    _assert_nothing_stored(tmp_path)
 
 
 def test_valid_hmac_accepted_and_secret_is_not_logged(client, caplog, monkeypatch):
@@ -207,12 +258,15 @@ def test_spelled_secret_alias_verifies(client, monkeypatch):
 
 
 def test_invalid_event_and_missing_id_are_rejected(client):
-    bad_event = client.post("/v1/polyares-postback", json=_payload(event="sale"))
+    bad_fields = _payload(event="sale")
+    bad_event = client.post("/v1/polyares-postback", json=bad_fields, headers=_signed(bad_fields))
     assert bad_event.status_code == 422
     assert bad_event.json()["error"] == "invalid_request"
+    missing_fields = {"event": "lead", "payout": "1", "category": "hvac"}
     missing = client.post(
         "/v1/polyares-postback",
-        json={"event": "lead", "payout": "1", "category": "hvac"},
+        json=missing_fields,
+        headers=_signed(missing_fields),
     )
     assert missing.status_code == 422
     assert "delivery_id or lead_id" in missing.json()["message"]
@@ -222,18 +276,17 @@ def test_invalid_event_and_missing_id_are_rejected(client):
     assert list_conversions() == []
 
 
-def test_form_post_and_blank_secret_counts_as_unset(client, caplog, monkeypatch):
-    monkeypatch.setenv("POLYARE_POSTBACK_SECRET", "   ")
-    caplog.set_level(logging.WARNING, logger="zaptu.polyares")
-    response = client.post("/v1/polyares-postback", data=_payload(event="return", payout="0"))
+def test_form_post_with_valid_signature(client):
+    fields = _payload(event="return", payout="0")
+    response = client.post("/v1/polyares-postback", data=fields, headers=_signed(fields))
     assert response.status_code == 200
     assert response.json()["event"] == "return"
-    assert "POLYARE_POSTBACK_SECRET is unset" in caplog.text
 
 
 def test_postgres_upsert_is_idempotent(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@pooler.example:6543/postgres")
-    monkeypatch.delenv("POLYARE_POSTBACK_SECRET", raising=False)
+    monkeypatch.setenv("POLYARE_POSTBACK_SECRET", SECRET)
+    monkeypatch.delenv("POLYARES_POSTBACK_SECRET", raising=False)
 
     from aslc import polyares_postback as pb
 
@@ -283,12 +336,19 @@ def test_postgres_upsert_is_idempotent(monkeypatch):
 
     con = FakeConn()
     monkeypatch.setattr(pb, "_pg_connect", lambda: con)
-    first = pb.record_postback(_payload(), raw_body=b"", query_string=b"", headers={})
-    second = pb.record_postback(
-        _payload(event="call", payout="15.00"),
+    first_body = _payload()
+    second_body = _payload(event="call", payout="15.00")
+    first = pb.record_postback(
+        first_body,
         raw_body=b"",
         query_string=b"",
-        headers={},
+        headers={"x-polyares-signature": _sign(SECRET, first_body)},
+    )
+    second = pb.record_postback(
+        second_body,
+        raw_body=b"",
+        query_string=b"",
+        headers={"x-polyares-signature": _sign(SECRET, second_body)},
     )
     assert first["duplicate"] is False
     assert second["duplicate"] is True
@@ -310,7 +370,8 @@ def test_postgres_failure_returns_503(client, monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(pb, "_pg_connect", boom)
-    response = client.post("/v1/polyares-postback", json=_payload())
+    fields = _payload()
+    response = client.post("/v1/polyares-postback", json=fields, headers=_signed(fields))
     assert response.status_code == 503
     assert response.json()["error"] == "storage_unavailable"
 
