@@ -1,4 +1,6 @@
 # Zaptu — Agent Service Lead Connector
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tommytap11-zaptu-257f0e5b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tommytap11-zaptu-257f0e5b)
+
 
 Repo: **https://github.com/TommyTap11/zaptu**  
 Public home: **[zaptu.ai](https://zaptu.ai)** (owned).
